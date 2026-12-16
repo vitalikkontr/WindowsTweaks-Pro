@@ -1,36 +1,52 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-<PropertyGroup>
-  <OutputType>WinExe</OutputType>
-  <TargetFramework>net8.0-windows8.0</TargetFramework>
-  <UseWPF>true</UseWPF>
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows8.0</TargetFramework>
+    <UseWPF>true</UseWPF>
 
-  <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
 
-  <AssemblyName>WindowsTweaks</AssemblyName>
-  <RootNamespace>WindowsTweaks</RootNamespace>
-  <Version>3.0.2.0</Version>
-  <Authors>Виталий Николаевич (vitalikkontr)</Authors>
-  <Company>WindowsTweaks Pro Edition</Company>
-  <Product>WindowsTweaks Pro - Системные твики Windows</Product>
-  <Description>Профессиональный инструмент для оптимизации и настройки Windows...</Description>
-  <Copyright>© 2026 Виталий Николаевич</Copyright>
+    <AssemblyName>WindowsTweaks</AssemblyName>
+    <RootNamespace>WindowsTweaks</RootNamespace>
 
-  <ApplicationIcon>app.ico</ApplicationIcon>
-  <PackageProjectUrl>https://github.com/vitalikkontr/WindowsTweaks-Pro</PackageProjectUrl>
-  <PackageIcon>app_icon.png</PackageIcon>
-  <AssemblyVersion>3.0.2.0</AssemblyVersion>
-  <FileVersion>3.0.2.0</FileVersion>
-</PropertyGroup>
+    <!-- Версии: все четыре поля вшиваются в VERSIONINFO exe -->
+    <Version>3.1.2.0</Version>
+    <AssemblyVersion>3.1.2.0</AssemblyVersion>
+    <FileVersion>3.1.2.0</FileVersion>
+    <InformationalVersion>3.1.2.0</InformationalVersion>
+    <!-- Без этого SDK дописывает к версии продукта «+хеш коммита» -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
 
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
+    <Authors>Виталий Николаевич (vitalikkontr)</Authors>
+    <Company>WindowsTweaks Pro Edition</Company>
+    <Product>WindowsTweaks Pro - Системные твики Windows</Product>
+    <Description>Профессиональный инструмент для оптимизации и настройки Windows...</Description>
+    <Copyright>© 2027 Виталий Николаевич</Copyright>
+
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <PackageProjectUrl>https://github.com/vitalikkontr/WindowsTweaks-Pro</PackageProjectUrl>
+    <PackageIcon>app_icon.png</PackageIcon>
+
+    <!-- SDK сам генерирует AssemblyInfo; ручной Properties\AssemblyInfo.cs конфликтует -->
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+  </PropertyGroup>
+
+  <!-- Debug: без оптимизации, полные символы -->
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'">
+    <Optimize>False</Optimize>
+    <DebugType>full</DebugType>
+  </PropertyGroup>
+
+  <!-- Release: оптимизированная сборка -->
+  <PropertyGroup Condition="'$(Configuration)'=='Release'">
     <Optimize>True</Optimize>
+    <DebugType>none</DebugType>
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Иконка ICO - встраивается внутрь EXE -->
+    <!-- Иконки встраиваются внутрь EXE -->
     <Resource Include="app.ico" />
-    <!-- Иконка PNG - встраивается внутрь EXE -->
     <Resource Include="app_icon.png" />
   </ItemGroup>
 

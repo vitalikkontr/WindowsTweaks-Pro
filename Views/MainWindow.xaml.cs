@@ -29,6 +29,40 @@ namespace WindowsTweaks
             InitializeComponent();
             NavigationList.SelectedIndex = 0;
             LoadPerformanceContent();
+
+            Loaded += async (s, e) => await CheckAppliedTweaksStateAsync();
+        }
+
+        /// <summary>
+        /// При запуске сверяет «применённые» твики с реальным состоянием системы.
+        /// Если Windows (обновление, политика) или другая программа сбросила настройку,
+        /// твик возвращается в «ожидает применения» — кнопка «Применить» вернёт его.
+        /// </summary>
+        private async System.Threading.Tasks.Task CheckAppliedTweaksStateAsync()
+        {
+            try
+            {
+                var drifted = await System.Threading.Tasks.Task.Run(() => tweakEngine.FindDriftedTweaks());
+                if (drifted.Count == 0) return;
+
+                tweakEngine.ResetToPending(drifted);
+
+                var names = new System.Text.StringBuilder();
+                foreach (var key in drifted)
+                    names.AppendLine("  •  " + tweakEngine.GetDescription(key));
+
+                ThemedDialog.Show(
+                    "Эти твики были применены раньше, но сейчас в системе не действуют\n" +
+                    "(настройку сбросило обновление Windows, политика или другая программа):\n\n" +
+                    names +
+                    "\nОни снова отмечены как ожидающие — нажмите «Применить», чтобы вернуть их.",
+                    "Состояние твиков изменилось",
+                    DialogIcon.Warning, this);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("Проверка состояния твиков: " + ex.Message);
+            }
         }
 
         private void Header_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
@@ -60,6 +94,8 @@ namespace WindowsTweaks
         {
             if (contentLoaders == null || NavigationList.SelectedIndex < 0)
                 return;
+
+            searchText = "";   // запрос поиска не переносим на другую страницу
 
             if (contentLoaders.ContainsKey(NavigationList.SelectedIndex))
                 contentLoaders[NavigationList.SelectedIndex]();

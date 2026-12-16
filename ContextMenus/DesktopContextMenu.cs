@@ -15,7 +15,12 @@ namespace WindowsTweaks
     /// </summary>
     public static class DesktopContextMenu
     {
-        private const string BasePath = @"Software\Classes\Directory\Background\shell";
+        // Контекстное меню именно РАБОЧЕГО СТОЛА. Прежняя версия писала в Directory\Background\shell —
+        // это фон ЛЮБОЙ папки в Проводнике, и пункты «рабочего стола» появлялись во всех окнах.
+        private const string BasePath = @"Software\Classes\DesktopBackground\Shell";
+
+        // Куда прежние версии программы ошибочно добавляли пункты (для миграции и очистки)
+        private const string LegacyBasePath = @"Software\Classes\Directory\Background\shell";
 
         // Основные инструменты
         private static readonly Dictionary<string, MenuItem> MainTools = new Dictionary<string, MenuItem>
@@ -40,6 +45,10 @@ namespace WindowsTweaks
             result.AppendLine("◆  ДОБАВЛЕНИЕ ИНСТРУМЕНТОВ В МЕНЮ РАБОЧЕГО СТОЛА");
             result.AppendLine("────────────────────────────────────────────");
             result.AppendLine();
+
+            int legacyRemoved = RemoveLegacyItems();
+            if (legacyRemoved > 0)
+                result.AppendLine($"✓ Перенесено из меню папок (старая версия): {legacyRemoved}");
 
             foreach (var tool in MainTools)
             {
@@ -171,16 +180,16 @@ namespace WindowsTweaks
                 key.SetValue("Position", "Bottom", RegistryValueKind.String);
             }
 
-            CreateSubItem(menuKey, "01Themes", "Темы", "themecpl.dll", "control /name Microsoft.Personalization");
-            CreateSubItem(menuKey, "02Background", "Фон рабочего стола", "imageres.dll,-112", "control /name Microsoft.Personalization /page pageWallpaper");
-            CreateSubItem(menuKey, "03Colors", "Цвета", "themecpl.dll", "control /name Microsoft.Personalization /page pageColorization");
+            CreateSubItem(menuKey, "01Themes", "Темы", "themecpl.dll", "explorer.exe ms-settings:themes");
+            CreateSubItem(menuKey, "02Background", "Фон рабочего стола", "imageres.dll,-112", "explorer.exe ms-settings:personalization-background");
+            CreateSubItem(menuKey, "03Colors", "Цвета", "themecpl.dll", "explorer.exe ms-settings:colors");
             CreateSubItem(menuKey, "04Fonts", "Шрифты", "fontext.dll", "control fonts");
-            CreateSubItem(menuKey, "05Sounds", "Звуки", "mmsys.cpl", "control mmsys.cpl,,1");
-            CreateSubItem(menuKey, "06DesktopIcons", "Значки рабочего стола", "imageres.dll,-183", "control desk.cpl,,0");
-            CreateSubItem(menuKey, "07Taskbar", "Панель задач", "taskbarcpl.dll", "control /name Microsoft.TaskbarAndStartMenu");
-            CreateSubItem(menuKey, "08LockScreen", "Экран блокировки", "imageres.dll,-5370", "control /name Microsoft.Personalization /page pageLockScreen");
-            CreateSubItem(menuKey, "09ScreenSaver", "Заставка", "shell32.dll,-17", "control desk.cpl,,1");
-            CreateSubItem(menuKey, "10StartMenu", "Пуск", "imageres.dll,-5316", "control /name Microsoft.TaskbarAndStartMenu");
+            CreateSubItem(menuKey, "05Sounds", "Звуки", "mmsys.cpl", "rundll32.exe shell32.dll,Control_RunDLL mmsys.cpl,,2");
+            CreateSubItem(menuKey, "06DesktopIcons", "Значки рабочего стола", "imageres.dll,-183", "rundll32.exe shell32.dll,Control_RunDLL desk.cpl,,0");
+            CreateSubItem(menuKey, "07Taskbar", "Панель задач", "taskbarcpl.dll", "explorer.exe ms-settings:taskbar");
+            CreateSubItem(menuKey, "08LockScreen", "Экран блокировки", "imageres.dll,-5370", "explorer.exe ms-settings:lockscreen");
+            CreateSubItem(menuKey, "09ScreenSaver", "Заставка", "shell32.dll,-17", "rundll32.exe shell32.dll,Control_RunDLL desk.cpl,,1");
+            CreateSubItem(menuKey, "10StartMenu", "Пуск", "imageres.dll,-5316", "explorer.exe ms-settings:personalization-start");
         }
 
         // ═══════════════════════════════════════════════════════════════════════════
@@ -206,6 +215,7 @@ namespace WindowsTweaks
             CreateSubItem(menuKey, "02DiskManagement", "Управление дисками", "imageres.dll,-109", "mmc.exe diskmgmt.msc");
             CreateSubItem(menuKey, "03Services", "Службы", "filemgmt.dll", "mmc.exe services.msc");
             CreateSubItem(menuKey, "04SystemProperties", "Свойства системы", "sysdm.cpl", "control sysdm.cpl");
+            CreateSubItem(menuKey, "05Display", "Параметры экрана", "desk.cpl", "explorer.exe ms-settings:display");
             CreateSubItem(menuKey, "06FolderOptions", "Параметры папок", "shell32.dll,-210", "control folders");
             CreateSubItem(menuKey, "07MouseProperties", "Указатели мыши", "main.cpl", "control main.cpl");
             CreateSubItem(menuKey, "08SystemInfo", "Сведения о системе", "msinfo32.exe", "msinfo32.exe");
@@ -274,6 +284,17 @@ namespace WindowsTweaks
 
             try
             {
+                int legacyRemoved = RemoveLegacyItems();
+                if (legacyRemoved > 0)
+                {
+                    successCount += legacyRemoved;
+                    result.AppendLine($"✓ Удалено из меню папок (старая версия): {legacyRemoved}");
+                }
+            }
+            catch { }
+
+            try
+            {
                 RestoreStandardPersonalization();
                 result.AppendLine($"✓ Восстановлена стандартная 'Персонализация' Windows");
             }
@@ -317,9 +338,85 @@ namespace WindowsTweaks
                             key.DeleteValue("ProgrammaticAccessOnly", false);
                         }
                     }
+
+                    // Пустой ключ в HKCU «перекрывает» системный из HKLM — удаляем его, если он больше ничего не содержит
+                    using (var key = Registry.CurrentUser.OpenSubKey(keyPath))
+                    {
+                        if (key != null && key.ValueCount == 0 && key.SubKeyCount == 0)
+                        {
+                            key.Close();
+                            Registry.CurrentUser.DeleteSubKey(keyPath, false);
+                        }
+                    }
                 }
                 catch { }
             }
+        }
+
+        /// <summary>
+        /// Удаляет пункты, которые прежние версии программы добавили в меню ВСЕХ папок.
+        /// Удаляются только наши ключи (по совпадению названия/команды) — чужие не затрагиваются.
+        /// </summary>
+        private static int RemoveLegacyItems()
+        {
+            int removed = 0;
+
+            try
+            {
+                using var legacy = Registry.CurrentUser.OpenSubKey(LegacyBasePath, true);
+                if (legacy == null) return 0;
+
+                foreach (var tool in MainTools)
+                {
+                    using (var item = legacy.OpenSubKey(tool.Key))
+                    using (var cmd = item?.OpenSubKey("command"))
+                    {
+                        string current = cmd?.GetValue("") as string;
+                        if (!string.Equals(current, tool.Value.Command, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                    }
+                    legacy.DeleteSubKeyTree(tool.Key, false);
+                    removed++;
+                }
+
+                var submenus = new Dictionary<string, string>
+                {
+                    ["PersonalizationPlus"] = "Персонализация+",
+                    ["SystemUtilities"] = "Системные утилиты"
+                };
+                foreach (var menu in submenus)
+                {
+                    using (var item = legacy.OpenSubKey(menu.Key))
+                    {
+                        string title = item?.GetValue("MUIVerb") as string;
+                        if (!string.Equals(title, menu.Value, StringComparison.Ordinal))
+                            continue;
+                    }
+                    legacy.DeleteSubKeyTree(menu.Key, false);
+                    removed++;
+                }
+            }
+            catch { }
+
+            return removed;
+        }
+
+        private static bool HasLegacyItems()
+        {
+            try
+            {
+                using var legacy = Registry.CurrentUser.OpenSubKey(LegacyBasePath);
+                if (legacy == null) return false;
+                foreach (var tool in MainTools)
+                {
+                    using var item = legacy.OpenSubKey(tool.Key + @"\command");
+                    if (string.Equals(item?.GetValue("") as string, tool.Value.Command, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                using var sub = legacy.OpenSubKey("SystemUtilities");
+                return sub != null;
+            }
+            catch { return false; }
         }
 
         public static bool AreDesktopToolsInstalled()
@@ -416,6 +513,13 @@ namespace WindowsTweaks
                 using var utilKey = key?.OpenSubKey("SystemUtilities");
                 info.AppendLine($"{(utilKey != null ? "✓" : "✗")}  Системные утилиты");
                 info.AppendLine();
+
+                if (HasLegacyItems())
+                {
+                    info.AppendLine("⚠  Найдены пункты старой версии в меню ВСЕХ папок.");
+                    info.AppendLine("   Нажмите «Добавить» (перенос) или «Удалить» (очистка).");
+                    info.AppendLine();
+                }
 
                 info.AppendLine("◇  ИКОНКИ В «СИСТЕМНЫЕ УТИЛИТЫ»");
                 info.AppendLine("────────────────────────────────────────────");

@@ -1,13 +1,20 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 
 namespace WindowsTweaks
 {
     public partial class MainWindow
     {
+        private bool isBusy;
+        private bool restorePointCreatedThisSession;
+
         private async void ApplyChanges_Click(object sender, RoutedEventArgs e)
         {
+            if (isBusy) return;
+
             // Собираем все твики, которые включены (галочка стоит), но ещё не применены
             var tweaksToApply = tweakEngine.GetEnabledButNotAppliedTweaks();
 
@@ -20,52 +27,143 @@ namespace WindowsTweaks
                 return;
             }
 
-            bool result = ThemedDialog.Confirm(
-                $"Будет применено твиков: {tweaksToApply.Count}\n\n" +
-                "Рекомендуется создать точку восстановления перед применением.", "Подтверждение", DialogIcon.Question, this);
-            if (result)
+            bool confirmed = ThemedDialog.Confirm(
+                $"Будет применено твиков: {tweaksToApply.Count}\n\n{BuildTweakList(tweaksToApply)}",
+                "Подтверждение", DialogIcon.Question, this);
+            if (!confirmed) return;
+
+            // Отдельное предупреждение для твиков с высоким риском
+            var risky = tweaksToApply.Where(k => TweakUi.Get(k)?.Risk == TweakRisk.Risky).ToList();
+            if (risky.Count > 0 && !ThemedDialog.Confirm(
+                    "⛔ Среди выбранных есть твики с высоким риском:\n\n" + BuildTweakList(risky) +
+                    "\n\nОни могут ослабить защиту системы или нарушить её работу. " +
+                    "Настоятельно рекомендуется точка восстановления.\n\nПродолжить?",
+                    "Высокий риск", DialogIcon.Warning, this))
+                return;
+
+            isBusy = true;
+            try
             {
+                // Предлагаем точку восстановления — один раз за сеанс
+                if (!restorePointCreatedThisSession &&
+                    ThemedDialog.Confirm(
+                        "Создать точку восстановления перед применением?\n\n" +
+                        "Это займёт несколько секунд и позволит откатить систему, если что-то пойдёт не так.",
+                        "Точка восстановления", DialogIcon.Question, this))
+                {
+                    bool created = await CreateRestorePointAsync(showSuccessDialog: false);
+                    if (!created && !ThemedDialog.Confirm(
+                            "Точку восстановления создать не удалось.\n\nПродолжить без неё?",
+                            "Продолжить?", DialogIcon.Warning, this))
+                        return;
+                }
+
                 StatusText.Text = $"⏳ Применение {tweaksToApply.Count} твиков...";
 
                 try
                 {
                     await tweakEngine.ApplySelectedTweaksAsync(tweaksToApply);
-                    StatusText.Text = $"✅ Успешно применено {tweaksToApply.Count} твиков!";
-
-                    ThemedDialog.Show(
-                        $"Применено твиков: {tweaksToApply.Count}\n\n" +
-                        "Некоторые изменения вступят в силу\n" +
-                        "после перезагрузки системы.", "Изменения применены", DialogIcon.Success, this);
-
-                    RefreshAllCheckboxes();
+                    ShowOperationResult(isRevert: false, requested: tweaksToApply.Count);
                 }
                 catch (Exception ex)
                 {
                     StatusText.Text = "❌ Ошибка при применении изменений";
-                    ThemedDialog.Show(
-                        $"Произошла ошибка:\n{ex.Message}", "Ошибка", DialogIcon.Error, this);
+                    ThemedDialog.Show($"Произошла ошибка:\n{ex.Message}", "Ошибка", DialogIcon.Error, this);
                 }
+
+                RefreshAllCheckboxes();
+            }
+            finally
+            {
+                isBusy = false;
             }
         }
 
-        private void CreateRestorePoint_Click(object sender, RoutedEventArgs e)
+        private async void CreateRestorePoint_Click(object sender, RoutedEventArgs e)
         {
-            StatusText.Text = "Создание точки восстановления...";
+            if (isBusy) return;
+
+            isBusy = true;
+            try { await CreateRestorePointAsync(showSuccessDialog: true); }
+            finally { isBusy = false; }
+        }
+
+        /// <summary>Создание точки восстановления в фоне — окно не «зависает» на время работы PowerShell.</summary>
+        private async Task<bool> CreateRestorePointAsync(bool showSuccessDialog)
+        {
+            StatusText.Text = "⏳ Создание точки восстановления...";
 
             try
             {
-                tweakEngine.CreateRestorePoint("WindowsTweaks - Перед изменениями");
-                StatusText.Text = "Точка восстановления создана";
+                await Task.Run(() => tweakEngine.CreateRestorePoint("WindowsTweaks - Перед изменениями"));
 
-                ThemedDialog.Show(
-                    "Точка восстановления системы успешно создана!", "Успешно", DialogIcon.Info, this);
+                restorePointCreatedThisSession = true;
+                StatusText.Text = "✅ Точка восстановления создана";
+
+                if (showSuccessDialog)
+                    ThemedDialog.Show("Точка восстановления системы успешно создана!", "Успешно", DialogIcon.Success, this);
+                return true;
             }
             catch (Exception ex)
             {
-                StatusText.Text = "Ошибка создания точки восстановления";
+                StatusText.Text = "❌ Ошибка создания точки восстановления";
                 ThemedDialog.Show(
-                    $"Не удалось создать точку восстановления:\n{ex.Message}", "Ошибка", DialogIcon.Error, this);
+                    $"Не удалось создать точку восстановления:\n{ex.Message}\n\n" +
+                    "Проверьте, что защита системы включена для диска C: " +
+                    "(Свойства системы → Защита системы).",
+                    "Ошибка", DialogIcon.Error, this);
+                return false;
             }
+        }
+
+        private string BuildTweakList(System.Collections.Generic.IEnumerable<string> keys, int max = 12)
+        {
+            var names = keys.Select(k => "• " + RiskPrefix(k) + tweakEngine.GetDescription(k)).ToList();
+            if (names.Count > max)
+            {
+                int rest = names.Count - max;
+                names = names.Take(max).ToList();
+                names.Add($"… и ещё {rest}");
+            }
+            return string.Join("\n", names);
+        }
+
+        /// <summary>Показывает РЕАЛЬНЫЙ итог операции: что выполнено, что нет и почему.</summary>
+        private void ShowOperationResult(bool isRevert, int requested)
+        {
+            var succeeded = tweakEngine.GetLastSucceeded();
+            var failures  = tweakEngine.GetLastFailures();
+            string verb   = isRevert ? "отменено" : "применено";
+
+            var message = new System.Text.StringBuilder();
+            if (succeeded.Count > 0)
+                message.AppendLine($"Успешно {verb}: {succeeded.Count} из {requested}");
+
+            if (failures.Count > 0)
+            {
+                if (message.Length > 0) message.AppendLine();
+                message.AppendLine($"Не удалось: {failures.Count}");
+                foreach (var failure in failures.Take(8))
+                    message.AppendLine("• " + failure);
+                if (failures.Count > 8)
+                    message.AppendLine($"… и ещё {failures.Count - 8} (подробности — в папке Logs)");
+                message.AppendLine();
+                message.AppendLine("Изменения неудавшихся твиков могли быть применены частично.");
+            }
+
+            if (succeeded.Count > 0 && tweakEngine.LastOperationNeedsRestart)
+            {
+                message.AppendLine();
+                message.AppendLine("Для части изменений нужна перезагрузка (или перезапуск Проводника).");
+            }
+
+            string title;
+            DialogIcon icon;
+            if (failures.Count == 0)            { title = isRevert ? "Твики отменены" : "Изменения применены"; icon = DialogIcon.Success; StatusText.Text = $"✅ Успешно {verb}: {succeeded.Count}"; }
+            else if (succeeded.Count == 0)      { title = "Ошибка";                                             icon = DialogIcon.Error;   StatusText.Text = $"❌ Не удалось выполнить ни одного твика"; }
+            else                                { title = "Выполнено частично";                                 icon = DialogIcon.Warning; StatusText.Text = $"⚠ {verb}: {succeeded.Count}, ошибок: {failures.Count}"; }
+
+            ThemedDialog.Show(message.ToString().TrimEnd(), title, icon, this);
         }
 
         private void HelpButton_Click(object sender, RoutedEventArgs e)
@@ -80,7 +178,12 @@ namespace WindowsTweaks
                 "⚠ ВАЖНЫЕ РЕКОМЕНДАЦИИ:\n\n" +
                 "• Создавайте точку восстановления перед изменениями!\n" +
                 "• Некоторые изменения требуют перезагрузки\n" +
-                "• Твики с ⚠ в названии требуют осторожности\n\n" +
+                "• Значки ⚠ и ⛔ у твика — степень риска, читайте подсказку\n\n" +
+                "ПОИСК, ПРЕСЕТЫ, ПРОФИЛИ:\n" +
+                "• Поле поиска ищет по всем разделам сразу\n" +
+                "• Пресеты отмечают готовый набор твиков\n" +
+                "• Профиль .json можно применить без окна:\n" +
+                "  WindowsTweaks.exe --apply профиль.json --silent\n\n" +
                 "Раздел «Администрирование» позволяет добавить системные\n" +
                 "утилиты в контекстные меню «Этот компьютер» и Рабочего стола.\n\n" +
                 "Разработчик: Виталий Николаевич (vitalikkontr)",
@@ -90,24 +193,28 @@ namespace WindowsTweaks
 
         private void AboutButton_Click(object sender, RoutedEventArgs e)
         {
+            string version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "3.1.2.0";
+
             ThemedDialog.Show(
-                "WindowsTweaks Pro Edition v3.0.2.0\n\n" +
+                $"WindowsTweaks Pro Edition v{version}\n\n" +
                 "Профессиональный инструмент для оптимизации\n" +
                 "и настройки операционной системы Windows.\n\n" +
                 "ОСНОВНЫЕ ВОЗМОЖНОСТИ:\n" +
-                "• 80+ твиков для оптимизации системы\n" +
+                "• 100+ твиков для оптимизации системы\n" +
                 "• Оптимизация производительности и питания\n" +
                 "• Настройка конфиденциальности\n" +
                 "• Управление службами Windows\n" +
                 "• Мгновенное применение и отмена твиков\n" +
                 "• Контекстные меню «Этот компьютер» и Рабочего стола\n\n" +
-                "НОВОЕ В v3.0.2.0:\n" +
+                "НОВОЕ В v3.1.2.0:\n" +
                 "• +16 новых твиков (игры, приватность, сеть, UI)\n" +
                 "• Отложенный запуск служб\n" +
                 "• Восстановление CMD в контекстном меню\n" +
-                "• Подсказки для каждого твика\n\n" +
+                "• Подсказки для каждого твика\n" +
+                "• Поиск, фильтры, пресеты, профили и режим командной строки\n" +
+                "• Откат к исходным значениям и проверка состояния твиков\n\n" +
                 "Разработчик: Виталий Николаевич (vitalikkontr)\n" +
-                "Версия: 3.0.2.0  |  24.06.2026  |  © 2026 WindowsTweaks Pro",
+                $"Версия: {version}  |  © 2027 WindowsTweaks Pro",
                 "О программе WindowsTweaks Pro",
                 DialogIcon.Info, this);
         }
@@ -247,7 +354,8 @@ namespace WindowsTweaks
         private void OpenSafeMode()
         {
             bool result = ThemedDialog.Confirm("Вы хотите перезагрузить компьютер в безопасном режиме?\n\n" +
-                "Компьютер будет перезагружен, и при следующем запуске откроется меню выбора режима загрузки.",
+                "Компьютер будет перезагружен через 5 секунд — сохраните открытые документы.\n" +
+                "При следующем запуске откроется меню выбора режима загрузки.",
                 "Безопасный режим", DialogIcon.Question, this);
             if (result)
             {
@@ -256,7 +364,7 @@ namespace WindowsTweaks
                     var psi = new System.Diagnostics.ProcessStartInfo
                     {
                         FileName = "shutdown",
-                        Arguments = "/r /o /f /t 0",
+                        Arguments = "/r /o /t 5",   // без /f: программы с несохранёнными данными не закрываются принудительно
                         Verb = "runas",
                         UseShellExecute = true
                     };
@@ -275,8 +383,12 @@ namespace WindowsTweaks
 
         private void OpenGroupPolicy()
         {
-            try { StartMmc("gpedit.msc"); }
-            catch
+            // mmc.exe сам не бросает исключение, если оснастки нет, — проверяем файл заранее
+            if (System.IO.File.Exists(System.IO.Path.Combine(Environment.SystemDirectory, "gpedit.msc")))
+            {
+                StartMmc("gpedit.msc");
+            }
+            else
             {
                 ThemedDialog.Show("Редактор групповой политики недоступен в данной версии Windows.\n\n" +
                     "Он доступен только в Pro, Enterprise и Education версиях Windows.",
@@ -295,14 +407,10 @@ namespace WindowsTweaks
 
         private async void RevertChanges_Click(object sender, RoutedEventArgs e)
         {
-            // Отменяем только те твики, которые ПРИМЕНЕНЫ, но галочка с них СНЯТА
-            var tweaksToRevert = new List<string>();
+            if (isBusy) return;
 
-            foreach (var appliedTweak in tweakEngine.GetAppliedTweaks())
-            {
-                if (!tweakEngine.IsTweakEnabled(appliedTweak))
-                    tweaksToRevert.Add(appliedTweak);
-            }
+            // Отменяем только те твики, которые ПРИМЕНЕНЫ, но галочка с них СНЯТА
+            var tweaksToRevert = tweakEngine.GetAppliedButDisabledTweaks();
 
             if (tweaksToRevert.Count == 0)
             {
@@ -314,27 +422,21 @@ namespace WindowsTweaks
             }
 
             bool result = ThemedDialog.Confirm($"⚠️ Будет отменено твиков: {tweaksToRevert.Count}\n\n" +
-                "Отменяются только те твики, с которых СНЯТЫ галочки.\n" +
-                "Твики с установленными галочками останутся активными.\n\n" +
-                "⚠️ ВНИМАНИЕ: Некоторые изменения могут потребовать перезагрузки!",
+                $"{BuildTweakList(tweaksToRevert)}\n\n" +
+                "Твики с установленными галочками останутся активными.\n" +
+                "Некоторые изменения могут потребовать перезагрузки.",
                 "Подтверждение отмены твиков", DialogIcon.Question, this);
-            if (result)
+            if (!result) return;
+
+            isBusy = true;
+            try
             {
                 StatusText.Text = $"⏳ Отмена {tweaksToRevert.Count} твиков...";
 
                 try
                 {
                     await tweakEngine.RevertSelectedTweaksAsync(tweaksToRevert);
-
-                    StatusText.Text = $"✅ Успешно отменено {tweaksToRevert.Count} твиков!";
-
-                    ThemedDialog.Show(
-                        $"Отменено твиков: {tweaksToRevert.Count}\n\n" +
-                        "Отменены только снятые вами твики.\n" +
-                        "Некоторые изменения вступят в силу\n" +
-                        "после перезагрузки системы.", "Твики отменены", DialogIcon.Success, this);
-
-                    RefreshAllCheckboxes();
+                    ShowOperationResult(isRevert: true, requested: tweaksToRevert.Count);
                 }
                 catch (Exception ex)
                 {
@@ -344,6 +446,12 @@ namespace WindowsTweaks
                         "Попробуйте запустить программу\n" +
                         "от имени администратора.", "Ошибка при отмене", DialogIcon.Error, this);
                 }
+
+                RefreshAllCheckboxes();
+            }
+            finally
+            {
+                isBusy = false;
             }
         }
 

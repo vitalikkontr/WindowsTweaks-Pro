@@ -24,6 +24,13 @@ namespace WindowsTweaks
                 "control.exe /name Microsoft.AdministrativeTools"
             ),
 
+            // Стандартный пункт «Управление» мы скрываем (см. HideManageItem), поэтому даём его замену
+            ["ComputerManagement"] = new MenuItem(
+                "Управление компьютером",
+                "mycomput.dll,0",
+                "mmc.exe compmgmt.msc"
+            ),
+
             ["ControlPanel"] = new MenuItem(
                 "Панель управления",
                 "shell32.dll,21",
@@ -178,26 +185,35 @@ namespace WindowsTweaks
 
             // 2. Создаем подпункты с исправленным экранированием кавычек для PowerShell
 
+            // Старые команды запускали «Start-Process bcdedit ... -Verb RunAs; shutdown /r /t 0» без ожидания:
+            // перезагрузка начиналась РАНЬШЕ, чем bcdedit успевал (или пользователь подтверждал UAC),
+            // и безопасный режим не включался. Теперь всё идёт одной цепочкой в одном elevated-cmd.
+            // Флаг /f у shutdown убран: он закрывал программы без сохранения данных.
+
             // Перезагрузка в среду восстановления (Диагностика)
             CreateSafeModeSubItem(subShellPath, "01Reboot", "Перезагрузка в меню диагностики", "shell32.dll,238",
-                "powershell.exe -WindowStyle Hidden -Command \"Start-Process shutdown.exe -ArgumentList \\\"/r /o /f /t 0\\\" -Verb RunAs\"");
+                ElevatedCmd("shutdown /r /o /t 10"));
 
             // Безопасный режим (Минимальный)
             CreateSafeModeSubItem(subShellPath, "02SafeMode", "Включить безопасный режим", "shell32.dll,47",
-                "powershell.exe -WindowStyle Hidden -Command \"Start-Process bcdedit -ArgumentList \\\"/set {current} safeboot minimal\\\" -Verb RunAs; shutdown /r /t 0\"");
+                ElevatedCmd("bcdedit /set {current} safeboot minimal && shutdown /r /t 10"));
 
-            // Безопасный режим с командной строкой (Две последовательные команды bcdedit)
+            // Безопасный режим с командной строкой
             CreateSafeModeSubItem(subShellPath, "03SafeModeCmd", "Безопасный режим с командной строкой", "cmd.exe,0",
-                "powershell.exe -WindowStyle Hidden -Command \"Start-Process bcdedit -ArgumentList \\\"/set {current} safeboot minimal\\\" -Verb RunAs; Start-Process bcdedit -ArgumentList \\\"/set {current} safebootalternateshell yes\\\" -Verb RunAs; shutdown /r /t 0\"");
+                ElevatedCmd("bcdedit /set {current} safeboot minimal && bcdedit /set {current} safebootalternateshell yes && shutdown /r /t 10"));
 
             // Безопасный режим с сетью
             CreateSafeModeSubItem(subShellPath, "04SafeModeNetwork", "Безопасный режим с поддержкой сети", "netcenter.dll,0",
-                "powershell.exe -WindowStyle Hidden -Command \"Start-Process bcdedit -ArgumentList \\\"/set {current} safeboot network\\\" -Verb RunAs; shutdown /r /t 0\"");
+                ElevatedCmd("bcdedit /set {current} safeboot network && shutdown /r /t 10"));
 
-            // Отмена безопасного режима
+            // Отмена безопасного режима (удаляем и safeboot, и safebootalternateshell)
             CreateSafeModeSubItem(subShellPath, "05SafeModeCancel", "Вернуть обычную загрузку Windows", "shell32.dll,81",
-                "powershell.exe -WindowStyle Hidden -Command \"Start-Process bcdedit -ArgumentList \\\"/deletevalue {current} safeboot\\\" -Verb RunAs; shutdown /r /t 0\"");
+                ElevatedCmd("bcdedit /deletevalue {current} safeboot & bcdedit /deletevalue {current} safebootalternateshell & shutdown /r /t 10"));
         }
+
+        /// <summary>Команда реестра: выполнить цепочку в cmd с правами администратора (один запрос UAC).</summary>
+        private static string ElevatedCmd(string chain)
+            => "powershell.exe -NoProfile -WindowStyle Hidden -Command \"Start-Process cmd.exe -ArgumentList '/c " + chain + "' -Verb RunAs -WindowStyle Hidden\"";
 
         private static void CreateSafeModeSubItem(string parentShellPath, string subItemName, string title, string icon, string command)
         {
@@ -448,4 +464,4 @@ namespace WindowsTweaks
             return info.ToString();
         }
     }
-}
+}

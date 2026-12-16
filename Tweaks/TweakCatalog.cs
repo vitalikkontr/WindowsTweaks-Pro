@@ -1,13 +1,18 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 using Microsoft.Win32;
 
 namespace WindowsTweaks
 {
     public partial class TweakEngine
     {
+        private const string UltimatePowerSchemeGuid = "e9a42b02-d5df-448d-aa00-03f14749eb61";
+        private const string BalancedPowerSchemeGuid = "381b4222-f694-41f0-9685-ff5bb260df2e";
+
         private Dictionary<string, TweakAction> InitializeTweakActions()
         {
-            return new Dictionary<string, TweakAction>
+            var tweaks = new Dictionary<string, TweakAction>
             {
                 // ═══════════════════════════════════════════════
                 // ПРОИЗВОДИТЕЛЬНОСТЬ
@@ -22,35 +27,52 @@ namespace WindowsTweaks
                 ["DisableSearchIndexing"] = new TweakAction(
                     "Отключение индексирования поиска (реестр)",
                     () => {
-                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Search", "PreventIndexingLowDiskSpaceMB", 1, RegistryValueKind.DWord);
                         SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Search", "DisableRemovableDriveIndexing", 1, RegistryValueKind.DWord);
-                        ExecuteCommand("sc stop WSearch");
-                        ExecuteCommand("sc config WSearch start=disabled");
+                        StopService("WSearch");
+                        SetServiceStart("WSearch", "disabled");
                     },
                     () => {
                         DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Search", "PreventIndexingLowDiskSpaceMB");
                         DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Search", "DisableRemovableDriveIndexing");
-                        ExecuteCommand("sc config WSearch start=auto");
-                        ExecuteCommand("sc start WSearch");
+                        // По умолчанию WSearch — «Автоматически (отложенный запуск)»
+                        SetServiceStart("WSearch", "delayed-auto");
+                        StartService("WSearch");
                     }
                 ),
 
                 ["DisableSuperfetch"] = new TweakAction(
                     "Отключение службы SuperFetch/SysMain",
                     () => {
-                        ExecuteCommand("sc stop SysMain");
-                        ExecuteCommand("sc config SysMain start=disabled");
+                        StopService("SysMain");
+                        SetServiceStart("SysMain", "disabled");
                     },
                     () => {
-                        ExecuteCommand("sc config SysMain start=auto");
-                        ExecuteCommand("sc start SysMain");
+                        SetServiceStart("SysMain", "auto");
+                        StartService("SysMain");
                     }
                 ),
 
                 ["OptimizePageFile"] = new TweakAction(
-                    "Оптимизация размера файла подкачки",
-                    () => SetRegistryValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles", new string[] { "C:\\pagefile.sys 2048 4096" }, RegistryValueKind.MultiString),
-                    () => DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles")
+                    "Оптимизация размера файла подкачки (фиксированный размер по объёму ОЗУ)",
+                    () => {
+                        // Фиксированный файл подкачки, размер зависит от ОЗУ: не фрагментируется
+                        // и не «пухнет» во время рендера/работы с большими файлами.
+                        long ram = GetTotalPhysicalMemoryMb();
+                        long initial = Math.Min(Math.Max(4096, ram / 2), 16384);
+                        long maximum = Math.Min(Math.Max(8192, ram), 32768);
+                        if (initial > maximum) initial = maximum;
+
+                        RunPowerShell("$cs = Get-CimInstance Win32_ComputerSystem; $cs.AutomaticManagedPagefile = $false; Set-CimInstance -InputObject $cs");
+                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles",
+                            new string[] { $"{SystemDrive}\\pagefile.sys {initial} {maximum}" }, RegistryValueKind.MultiString);
+                    },
+                    () => {
+                        // Возвращаем управление размером файла подкачки системе.
+                        // ВАЖНО: нельзя просто удалить PagingFiles — тогда в системе не останется файла подкачки.
+                        RunPowerShell("$cs = Get-CimInstance Win32_ComputerSystem; $cs.AutomaticManagedPagefile = $true; Set-CimInstance -InputObject $cs");
+                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles",
+                            new string[] { "?:\\pagefile.sys" }, RegistryValueKind.MultiString);
+                    }
                 ),
 
                 ["DisableHibernation"] = new TweakAction(
@@ -83,32 +105,63 @@ namespace WindowsTweaks
                     "Отключение Windows Defender",
                     () => {
                         SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender", "DisableAntiSpyware", 1, RegistryValueKind.DWord);
-                        ExecuteCommand("sc stop WinDefend");
-                        ExecuteCommand("sc config WinDefend start=disabled");
+                        try
+                        {
+                            SetServiceStart("WinDefend", "disabled");
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender", "DisableAntiSpyware");
+                            throw new InvalidOperationException(
+                                "Windows не позволяет изменить службу WinDefend — включена «Защита от подделки» (Tamper Protection). " +
+                                "Отключите её: Безопасность Windows → Защита от вирусов и угроз → Параметры → Защита от подделки, и повторите.");
+                        }
+                        StopService("WinDefend");
                     },
                     () => {
                         DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows Defender", "DisableAntiSpyware");
-                        ExecuteCommand("sc config WinDefend start=auto");
-                        ExecuteCommand("sc start WinDefend");
+                        // Если Tamper Protection была включена, служба и не менялась — ошибку здесь игнорируем
+                        try { SetServiceStart("WinDefend", "auto"); } catch (InvalidOperationException) { }
+                        StartService("WinDefend");
                     }
                 ),
 
                 ["DisableStartupDelay"] = new TweakAction(
                     "Отключить задержку запуска программ при старте",
-                    () => SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec", 0, RegistryValueKind.DWord),
-                    () => DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec")
+                    // Параметр Serialize читается из HKCU (в HKLM он не действует)
+                    () => SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec", 0, RegistryValueKind.DWord),
+                    () => {
+                        DeleteRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec");
+                        // Значение, которое писали прошлые версии программы
+                        DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "StartupDelayInMSec");
+                    }
                 ),
 
                 ["DisableBackgroundApps"] = new TweakAction(
                     "Отключить фоновые приложения",
-                    () => SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1, RegistryValueKind.DWord),
-                    () => SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 0, RegistryValueKind.DWord)
+                    () => {
+                        SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1, RegistryValueKind.DWord);
+                        // 2 = запретить всем приложениям работать в фоне (политика, действует и на Windows 11)
+                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy", "LetAppsRunInBackground", 2, RegistryValueKind.DWord);
+                    },
+                    () => {
+                        SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 0, RegistryValueKind.DWord);
+                        DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy", "LetAppsRunInBackground");
+                    }
                 ),
 
                 ["DisableGameBar"] = new TweakAction(
                     "Отключить Xbox Game Bar",
-                    () => SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 0, RegistryValueKind.DWord),
-                    () => SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 1, RegistryValueKind.DWord)
+                    () => {
+                        SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 0, RegistryValueKind.DWord);
+                        SetRegistryValue(@"HKEY_CURRENT_USER\System\GameConfigStore", "GameDVR_Enabled", 0, RegistryValueKind.DWord);
+                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR", 0, RegistryValueKind.DWord);
+                    },
+                    () => {
+                        SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 1, RegistryValueKind.DWord);
+                        SetRegistryValue(@"HKEY_CURRENT_USER\System\GameConfigStore", "GameDVR_Enabled", 1, RegistryValueKind.DWord);
+                        DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\GameDVR", "AllowGameDVR");
+                    }
                 ),
 
                 ["DisableTransparency"] = new TweakAction(
@@ -122,37 +175,46 @@ namespace WindowsTweaks
                 ["DelayedServicesStart"] = new TweakAction(
                     "Отложенный запуск служб для ускорения старта",
                     () => {
-                        // Переводим ряд автоматических служб в режим отложенного запуска
-                        ExecuteCommand("sc config DiagTrack start=delayed-auto");
-                        ExecuteCommand("sc config wuauserv start=delayed-auto");
-                        ExecuteCommand("sc config WSearch start=delayed-auto");
-                        ExecuteCommand("sc config BITS start=delayed-auto");
+                        // Только службы, которые по умолчанию стартуют автоматически.
+                        // (wuauserv и BITS по умолчанию «вручную» — перевод их в auto только замедлил бы загрузку)
+                        SetServiceStartUnlessDisabled("DiagTrack", "delayed-auto");
+                        SetServiceStartUnlessDisabled("Spooler", "delayed-auto");
+                        SetServiceStartUnlessDisabled("SysMain", "delayed-auto");
                     },
                     () => {
-                        ExecuteCommand("sc config DiagTrack start=auto");
-                        ExecuteCommand("sc config wuauserv start=auto");
-                        ExecuteCommand("sc config WSearch start=auto");
-                        ExecuteCommand("sc config BITS start=auto");
+                        SetServiceStart("DiagTrack", "auto");
+                        SetServiceStart("Spooler", "auto");
+                        SetServiceStart("SysMain", "auto");
                     }
                 ),
 
                 ["DisableReservedStorage"] = new TweakAction(
                     "Отключение зарезервированного хранилища Windows",
-                    () => SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\ReserveManager", "ShippedWithReserves", 0, RegistryValueKind.DWord),
-                    () => SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\ReserveManager", "ShippedWithReserves", 1, RegistryValueKind.DWord)
+                    // Значение реестра ShippedWithReserves только отражает состояние — менять нужно через DISM
+                    () => ExecuteCommand("DISM /Online /Set-ReservedStorageState /State:Disabled"),
+                    () => ExecuteCommand("DISM /Online /Set-ReservedStorageState /State:Enabled")
                 ),
 
                 ["EnableUltimatePowerPlan"] = new TweakAction(
                     "Включение скрытой схемы питания (максимальная производительность)",
                     () => {
-                        // Создаём схему и сразу активируем её
-                        ExecuteCommand("powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61");
-                        ExecuteCommand("powercfg /setactive e9a42b02-d5df-448d-aa00-03f14749eb61");
+                        // UltimatePowerSchemeGuid – скрытый системный шаблон (источник),
+                        // копия создаётся с нашим постоянным GUID, отличным от источника.
+                        const string customSchemeGuid = "7b3c1f2a-9d4e-4c8b-a6f1-2e5d8c9b0a14";
+
+                        if (!PowerSchemeExists(customSchemeGuid))
+                            ExecuteCommand($"powercfg /duplicatescheme {UltimatePowerSchemeGuid} {customSchemeGuid}");
+
+                        ExecuteCommand($"powercfg /setactive {customSchemeGuid}");
                     },
                     () => {
-                        // Возвращаем стандартную схему «Высокая производительность» и удаляем созданную
-                        ExecuteCommand("powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
-                        ExecuteCommand("powercfg -delete e9a42b02-d5df-448d-aa00-03f14749eb61");
+                        const string customSchemeGuid = "7b3c1f2a-9d4e-4c8b-a6f1-2e5d8c9b0a14";
+
+                        // Возвращаем «Сбалансированную» схему и удаляем только нашу копию
+                        ExecuteCommand($"powercfg /setactive {BalancedPowerSchemeGuid}");
+
+                        if (PowerSchemeExists(customSchemeGuid))
+                            ExecuteCommand($"powercfg /delete {customSchemeGuid}");
                     }
                 ),
 
@@ -168,28 +230,29 @@ namespace WindowsTweaks
                     () => ExecuteCommand("powercfg -change -disk-timeout-ac 20")
                 ),
 
-                ["IncreaseThumbnailCache"] = new TweakAction(
-                    "Увеличение кэша превью изображений",
-                    () => {
-                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer", "ThumbCacheSizeMB", 1024, RegistryValueKind.DWord);
-                    },
-                    () => {
-                        DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer", "ThumbCacheSizeMB");
-                    }
-                ),
-
                 ["MoveTempFolder"] = new TweakAction(
                     "Перенос папки Temp в корень диска C:\\Temp",
                     () => {
-                        // Создаём папку и меняем переменные окружения
-                        ExecuteCommand("if not exist C:\\Temp mkdir C:\\Temp");
-                        ExecuteCommand("setx TEMP C:\\Temp /M");
-                        ExecuteCommand("setx TMP C:\\Temp /M");
+                        EnsureDirectory(TempFolderPath);
+
+                        // Пользовательская переменная (HKCU) имеет приоритет над системной (HKLM),
+                        // поэтому менять нужно обе — setx /M менял только системную и для пользователя ничего не давал.
+                        string machineEnv = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+                        string userEnv = @"HKEY_CURRENT_USER\Environment";
+                        foreach (string name in new[] { "TEMP", "TMP" })
+                        {
+                            SetRegistryValue(machineEnv, name, TempFolderPath, RegistryValueKind.ExpandString);
+                            SetRegistryValue(userEnv, name, TempFolderPath, RegistryValueKind.ExpandString);
+                        }
                     },
                     () => {
-                        string defaultTemp = "%SystemRoot%\\Temp";
-                        ExecuteCommand($"setx TEMP {defaultTemp} /M");
-                        ExecuteCommand($"setx TMP {defaultTemp} /M");
+                        string machineEnv = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+                        string userEnv = @"HKEY_CURRENT_USER\Environment";
+                        foreach (string name in new[] { "TEMP", "TMP" })
+                        {
+                            SetRegistryValue(machineEnv, name, @"%SystemRoot%\TEMP", RegistryValueKind.ExpandString);
+                            SetRegistryValue(userEnv, name, @"%USERPROFILE%\AppData\Local\Temp", RegistryValueKind.ExpandString);
+                        }
                     }
                 ),
 
@@ -198,106 +261,85 @@ namespace WindowsTweaks
                 // ═══════════════════════════════════════════════
 
                 ["EmptyFolderMenu"] = new TweakAction(
-    "Пункт ПКМ 'Удалить содержимое папки'",
-    () => {
-        // Меняем корень на LocalMachine для 100% срабатывания в системе
-        string folderShellPath = @"SOFTWARE\Classes\Directory\shell\EmptyFolder";
+                    "Пункт ПКМ 'Удалить содержимое папки'",
+                    () => {
+                        string shellPath = @"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\Directory\shell\EmptyFolder";
+                        SetRegistryValue(shellPath, "", "Удалить содержимое папки", RegistryValueKind.String);
+                        SetRegistryValue(shellPath, "Icon", "imageres.dll,257", RegistryValueKind.String);
 
-        using (var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(folderShellPath, true))
-        {
-            if (key != null)
-            {
-                key.SetValue("", "Удалить содержимое папки", RegistryValueKind.String);
-                // Иконка папки со стрелочкой или крестиком из imageres.dll
-                key.SetValue("Icon", "imageres.dll,257", RegistryValueKind.String);
-            }
-        }
-
-        using (var cmdKey = Microsoft.Win32.Registry.LocalMachine.CreateSubKey($"{folderShellPath}\\command", true))
-        {
-            if (cmdKey != null)
-            {
-                // Используем строку без лишнего escape-хаоса, Windows отлично понимает такой формат:
-                string cmdCommand = @"cmd.exe /c ""cd /d ""%1"" && del /s /f /q *.* && rd /s /q .""";
-
-                cmdKey.SetValue("", cmdCommand, RegistryValueKind.String);
-            }
-        }
-    },
-    () => {
-        // Откат твика из HKLM
-        string folderShellPath = @"SOFTWARE\Classes\Directory\shell\EmptyFolder";
-        Microsoft.Win32.Registry.LocalMachine.DeleteSubKeyTree(folderShellPath, false);
-    }
-),
+                        // Без подтверждения. Всё выполняется только если cd в папку удался
+                        // (иначе del сработал бы в чужой папке). Пути в кавычках: пробелы, скобки и & не мешают.
+                        string command = "cmd.exe /s /c \"cd /d \"%1\" && (del /s /f /q *.* >nul & rd /s /q .)\"";
+                        SetRegistryValue(shellPath + @"\command", "", command, RegistryValueKind.String);
+                    },
+                    () => DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\Directory\shell\EmptyFolder")
+                ),
                 // ═══════════════════════════════════════════════
                 // СИСТЕМНЫЕ УТИЛИТЫ / ИНТЕРФЕЙС
                 // ═══════════════════════════════════════════════
 
                 ["EnableClassicPhotoViewer"] = new TweakAction(
-    "Включить классический Просмотр фотографий Windows",
-    () => {
-        // Путь к регистрации самого просмотрщика как обработчика
-        string photoViewerPath = @"SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities\FileAssociations";
+                    "Включить классический Просмотр фотографий Windows",
+                    () => {
+                        const string viewerDll = "%ProgramFiles%\\Windows Photo Viewer\\photoviewer.dll";
+                        string caps = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities";
+                        string[] imageExts = { ".jpg", ".jpeg", ".jfif", ".png", ".gif", ".bmp", ".dib", ".tiff", ".tif" };
 
-        using (var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(photoViewerPath, true))
-        {
-            if (key != null)
-            {
-                // Привязываем форматы к классическому движку PhotoViewer
-                key.SetValue(".jpg", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".jpeg", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".png", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".gif", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".bmp", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".tiff", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".tif", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".wdp", "PhotoViewer.FileAssoc.Wdp", RegistryValueKind.String);
-            }
-        }
+                        // ОБЯЗАТЕЛЬНО: собственные классы WindowsTweaks.PhotoViewer.* — системные PhotoViewer.FileAssoc.* уже есть в Windows
+                        // и защищены TrustedInstaller (запись в них даёт «Недостаточно прав»)
+                        var classes = new Dictionary<string, string>
+                        {
+                            ["WindowsTweaks.PhotoViewer.Tiff"] = "{FFE2A43C-56B9-4bf5-9A79-CC6D4285608A}",
+                            ["WindowsTweaks.PhotoViewer.Wdp"]  = "{60fd46de-f830-4894-a628-6fa81bc0190d}"
+                        };
+                        foreach (var cls in classes)
+                        {
+                            string open = $@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\{cls.Key}\shell\open";
+                            SetRegistryValue(open + @"\command", "",
+                                "%SystemRoot%\\System32\\rundll32.exe \"%ProgramFiles%\\Windows Photo Viewer\\PhotoViewer.dll\", ImageView_Fullscreen %1",
+                                RegistryValueKind.ExpandString);
+                            SetRegistryValue(open + @"\DropTarget", "Clsid", cls.Value, RegistryValueKind.String);
+                            try { SetRegistryValue(open, "MuiVerb", "@" + viewerDll + ",-3043", RegistryValueKind.ExpandString); } catch { }
+                        }
 
-        // Дополнительно регистрируем классы в HKCR (через HKLM\SOFTWARE\Classes), чтобы Windows видела их в меню "Открыть с помощью"
-        string[] classes = { "PhotoViewer.FileAssoc.Tiff", "PhotoViewer.FileAssoc.Wdp" };
-        foreach (var cls in classes)
-        {
-            string shellOpenPath = $@"SOFTWARE\Classes\{cls}\shell\open";
-            using (var openKey = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(shellOpenPath, true))
-            {
-                if (openKey != null)
-                {
-                    openKey.SetValue("MuiVerb", "@%ProgramFiles%\\Windows Photo Viewer\\photoviewer.dll,-3043", RegistryValueKind.String);
-                }
-            }
+                        // Пункт в меню «Открыть с помощью» для каждого расширения
+                        foreach (string ext in imageExts)
+                        {
+                            try { SetRegistryValue($@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\{ext}\OpenWithProgids", "WindowsTweaks.PhotoViewer.Tiff", new byte[0], RegistryValueKind.None); }
+                            catch { }
+                        }
 
-            using (var cmdKey = Microsoft.Win32.Registry.LocalMachine.CreateSubKey($@"{shellOpenPath}\command", true))
-            {
-                if (cmdKey != null)
-                {
-                    // Запуск через rundll32 системной библиотеки photoviewer.dll
-                    cmdKey.SetValue("", @"rundll32.exe ""%ProgramFiles%\Windows Photo Viewer\photoviewer.dll"", ImageView_Fullscreen %1", RegistryValueKind.String);
-                }
-            }
-        }
-    },
-    () => {
-        // Откат твика — удаляем ассоциации из Capabilities
-        string photoViewerPath = @"SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities\FileAssociations";
-        using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(photoViewerPath, true))
-        {
-            if (key != null)
-            {
-                string[] extensions = { ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".tif", ".wdp" };
-                foreach (var ext in extensions)
-                {
-                    key.DeleteValue(ext, false);
-                }
-            }
-        }
-
-        // Сами классы PhotoViewer.FileAssoc можно не удалять, без ассоциаций они "спят", 
-        // но при желании можно очистить ветки SOFTWARE\Classes\PhotoViewer.FileAssoc.Tiff и Wdp
-    }
-),
+                        // НЕОБЯЗАТЕЛЬНО: раздел Microsoft\Windows Photo Viewer на ряде сборок защищён TrustedInstaller —
+                        // он нужен только для строки в «Приложениях по умолчанию»
+                        try
+                        {
+                            foreach (string ext in imageExts)
+                                SetRegistryValue(caps + @"\FileAssociations", ext, "WindowsTweaks.PhotoViewer.Tiff", RegistryValueKind.String);
+                            SetRegistryValue(caps + @"\FileAssociations", ".wdp", "WindowsTweaks.PhotoViewer.Wdp", RegistryValueKind.String);
+                            SetRegistryValue(caps + @"\FileAssociations", ".jxr", "WindowsTweaks.PhotoViewer.Wdp", RegistryValueKind.String);
+                            SetRegistryValue(caps, "ApplicationName", "@" + viewerDll + ",-3009", RegistryValueKind.ExpandString);
+                            SetRegistryValue(caps, "ApplicationDescription", "@" + viewerDll + ",-3069", RegistryValueKind.ExpandString);
+                            SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\RegisteredApplications", "Windows Photo Viewer",
+                                @"SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities", RegistryValueKind.String);
+                        }
+                        catch { }
+                    },
+                    () => {
+                        foreach (string ext in new[] { ".jpg", ".jpeg", ".jfif", ".png", ".gif", ".bmp", ".dib", ".tiff", ".tif" })
+                        {
+                            try { DeleteRegistryValue($@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\{ext}\OpenWithProgids", "WindowsTweaks.PhotoViewer.Tiff"); }
+                            catch { }
+                        }
+                        try
+                        {
+                            DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities");
+                            DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\RegisteredApplications", "Windows Photo Viewer");
+                        }
+                        catch { }
+                        DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\WindowsTweaks.PhotoViewer.Tiff");
+                        DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\WindowsTweaks.PhotoViewer.Wdp");
+                    }
+                ),
 
                 // ═══════════════════════════════════════════════
                 // КОНФИДЕНЦИАЛЬНОСТЬ
@@ -307,13 +349,15 @@ namespace WindowsTweaks
                     "Отключение телеметрии Windows",
                     () => {
                         SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", 0, RegistryValueKind.DWord);
-                        ExecuteCommand("sc stop DiagTrack");
-                        ExecuteCommand("sc config DiagTrack start=disabled");
+                        StopService("DiagTrack");
+                        SetServiceStart("DiagTrack", "disabled");
                     },
                     () => {
-                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", 3, RegistryValueKind.DWord);
-                        ExecuteCommand("sc config DiagTrack start=auto");
-                        ExecuteCommand("sc start DiagTrack");
+                        // Раньше здесь записывалось 3 (полная телеметрия) — это не состояние «по умолчанию».
+                        // Снимаем политику, и Windows возвращается к своим настройкам.
+                        DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry");
+                        SetServiceStart("DiagTrack", "auto");
+                        StartService("DiagTrack");
                     }
                 ),
 
@@ -350,13 +394,21 @@ namespace WindowsTweaks
                 ["BlockDiagnosticData"] = new TweakAction(
                     "Блокировка сбора диагностических данных",
                     () => SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection", "AllowTelemetry", 0, RegistryValueKind.DWord),
-                    () => SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection", "AllowTelemetry", 3, RegistryValueKind.DWord)
+                    () => DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection", "AllowTelemetry")
                 ),
 
                 ["DisableCloudSync"] = new TweakAction(
                     "Отключение облачной синхронизации",
-                    () => SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\SettingSync", "SyncPolicy", 5, RegistryValueKind.DWord),
-                    () => SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\SettingSync", "SyncPolicy", 1, RegistryValueKind.DWord)
+                    () => {
+                        // Настоящая политика «Не синхронизировать» (параметр SyncPolicy в HKCU ни на что не влиял)
+                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\SettingSync", "DisableSettingSync", 2, RegistryValueKind.DWord);
+                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\SettingSync", "DisableSettingSyncUserOverride", 1, RegistryValueKind.DWord);
+                    },
+                    () => {
+                        DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\SettingSync", "DisableSettingSync");
+                        DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\SettingSync", "DisableSettingSyncUserOverride");
+                        DeleteRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\SettingSync", "SyncPolicy"); // след прошлых версий
+                    }
                 ),
 
                 ["DisableActivityHistory"] = new TweakAction(
@@ -386,71 +438,6 @@ namespace WindowsTweaks
                 // ═══════════════════════════════════════════════
                 // СИСТЕМНЫЕ УТИЛИТЫ / ИНТЕРФЕЙС
                 // ═══════════════════════════════════════════════
-
-                ["EnableClassicPhotoViewer"] = new TweakAction(
-    "Включить классический Просмотр фотографий Windows",
-    () => {
-        // Путь к регистрации самого просмотрщика как обработчика
-        string photoViewerPath = @"SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities\FileAssociations";
-
-        using (var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(photoViewerPath, true))
-        {
-            if (key != null)
-            {
-                // Привязываем форматы к классическому движку PhotoViewer
-                key.SetValue(".jpg", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".jpeg", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".png", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".gif", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".bmp", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".tiff", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".tif", "PhotoViewer.FileAssoc.Tiff", RegistryValueKind.String);
-                key.SetValue(".wdp", "PhotoViewer.FileAssoc.Wdp", RegistryValueKind.String);
-            }
-        }
-
-        // Дополнительно регистрируем классы в HKCR (через HKLM\SOFTWARE\Classes), чтобы Windows видела их в меню "Открыть с помощью"
-        string[] classes = { "PhotoViewer.FileAssoc.Tiff", "PhotoViewer.FileAssoc.Wdp" };
-        foreach (var cls in classes)
-        {
-            string shellOpenPath = $@"SOFTWARE\Classes\{cls}\shell\open";
-            using (var openKey = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(shellOpenPath, true))
-            {
-                if (openKey != null)
-                {
-                    openKey.SetValue("MuiVerb", "@%ProgramFiles%\\Windows Photo Viewer\\photoviewer.dll,-3043", RegistryValueKind.String);
-                }
-            }
-
-            using (var cmdKey = Microsoft.Win32.Registry.LocalMachine.CreateSubKey($@"{shellOpenPath}\command", true))
-            {
-                if (cmdKey != null)
-                {
-                    // Запуск через rundll32 системной библиотеки photoviewer.dll
-                    cmdKey.SetValue("", @"rundll32.exe ""%ProgramFiles%\Windows Photo Viewer\photoviewer.dll"", ImageView_Fullscreen %1", RegistryValueKind.String);
-                }
-            }
-        }
-    },
-    () => {
-        // Откат твика — удаляем ассоциации из Capabilities
-        string photoViewerPath = @"SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities\FileAssociations";
-        using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(photoViewerPath, true))
-        {
-            if (key != null)
-            {
-                string[] extensions = { ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".tif", ".wdp" };
-                foreach (var ext in extensions)
-                {
-                    key.DeleteValue(ext, false);
-                }
-            }
-        }
-
-        // Сами классы PhotoViewer.FileAssoc можно не удалять, без ассоциаций они "спят", 
-        // но при желании можно очистить ветки SOFTWARE\Classes\PhotoViewer.FileAssoc.Tiff и Wdp
-    }
-),
 
                 // НОВЫЕ ТВИКИ КОНФИДЕНЦИАЛЬНОСТИ
 
@@ -485,7 +472,8 @@ namespace WindowsTweaks
                 ["DisableAudioDucking"] = new TweakAction(
                     "Отключение автоприглушения звука при использовании микрофона",
                     () => SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Multimedia\Audio", "UserDuckingPreference", 3, RegistryValueKind.DWord),
-                    () => SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Multimedia\Audio", "UserDuckingPreference", 0, RegistryValueKind.DWord)
+                    // По умолчанию в Windows: 1 = «уменьшить громкость других звуков на 80%»
+                    () => SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Multimedia\Audio", "UserDuckingPreference", 1, RegistryValueKind.DWord)
                 ),
 
                 // ═══════════════════════════════════════════════
@@ -501,19 +489,17 @@ namespace WindowsTweaks
                 ["OptimizeTCPIP"] = new TweakAction(
                     "Оптимизация TCP/IP",
                     () => {
-                        // chimney/dca/netdma удалены в Win10 — используем актуальные параметры
                         ExecuteCommand("netsh int tcp set global autotuninglevel=normal");
                         ExecuteCommand("netsh int tcp set global rss=enabled");
                         ExecuteCommand("netsh int tcp set global rsc=enabled");
                         ExecuteCommand("netsh int tcp set heuristics disabled");
-                        ExecuteCommand("netsh int tcp set global initialRto=2000");
                     },
                     () => {
+                        // Значения по умолчанию Windows 10/11
                         ExecuteCommand("netsh int tcp set global autotuninglevel=normal");
                         ExecuteCommand("netsh int tcp set global rss=enabled");
-                        ExecuteCommand("netsh int tcp set global rsc=disabled");
+                        ExecuteCommand("netsh int tcp set global rsc=enabled");
                         ExecuteCommand("netsh int tcp set heuristics enabled");
-                        ExecuteCommand("netsh int tcp set global initialRto=3000");
                     }
                 ),
 
@@ -521,7 +507,8 @@ namespace WindowsTweaks
                 ["FlushDNSCache"] = new TweakAction(
                     "Очистка кэша DNS",
                     () => ExecuteCommand("ipconfig /flushdns"),
-                    () => { /* Одноразовое действие — откат не требуется */ }
+                    () => { /* Одноразовое действие — откат не требуется */ },
+                    isOneShot: true
                 ),
 
                 ["ResetNetworkAdapters"] = new TweakAction(
@@ -531,13 +518,22 @@ namespace WindowsTweaks
                         ExecuteCommand("netsh int ip reset");
                         // Требует перезагрузки для вступления в силу
                     },
-                    () => { /* Одноразовое действие — откат не требуется */ }
+                    () => { /* Одноразовое действие — откат не требуется */ },
+                    isOneShot: true
                 ),
 
                 ["DisableMeteredConnection"] = new TweakAction(
                     "Отключение лимитированного подключения",
-                    () => SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\DefaultMediaCost", "Ethernet", 1, RegistryValueKind.DWord),
-                    () => SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\DefaultMediaCost", "Ethernet", 2, RegistryValueKind.DWord)
+                    () => {
+                        // Ethernet по умолчанию уже «без лимита» (1), а Wi-Fi — «лимитированный» (2)
+                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\DefaultMediaCost", "Ethernet", 1, RegistryValueKind.DWord);
+                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\DefaultMediaCost", "WiFi", 1, RegistryValueKind.DWord);
+                    },
+                    () => {
+                        // Раньше откат ставил Ethernet=2, то есть ДЕЛАЛ Ethernet лимитированным
+                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\DefaultMediaCost", "Ethernet", 1, RegistryValueKind.DWord);
+                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\DefaultMediaCost", "WiFi", 2, RegistryValueKind.DWord);
+                    }
                 ),
 
                 ["OptimizeQoS"] = new TweakAction(
@@ -548,8 +544,13 @@ namespace WindowsTweaks
 
                 ["DisableNetBIOS"] = new TweakAction(
                     "Отключить NetBIOS через TCP/IP (безопасность)",
-                    () => SetRegistryValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\NetBT\Parameters", "NodeType", 2, RegistryValueKind.DWord),
-                    () => SetRegistryValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\NetBT\Parameters", "NodeType", 1, RegistryValueKind.DWord)
+                    // Настоящее отключение — параметр NetbiosOptions=2 у каждого сетевого адаптера
+                    // (NodeType=2 лишь переключал режим разрешения имён и NetBIOS не отключал)
+                    () => SetValueInAllSubKeys(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces", "NetbiosOptions", 2, RegistryValueKind.DWord, "Tcpip_"),
+                    () => {
+                        SetValueInAllSubKeys(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces", "NetbiosOptions", 0, RegistryValueKind.DWord, "Tcpip_");
+                        DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\NetBT\Parameters", "NodeType"); // след прошлых версий
+                    }
                 ),
 
                 ["DisableLLMNR"] = new TweakAction(
@@ -559,9 +560,13 @@ namespace WindowsTweaks
                 ),
 
                 ["OptimizeMTU"] = new TweakAction(
-                    "Оптимизировать MTU для лучшей производительности",
-                    () => ExecuteCommand("netsh interface ipv4 set subinterface \"Ethernet\" mtu=1500 store=persistent"),
-                    () => ExecuteCommand("netsh interface ipv4 set subinterface \"Ethernet\" mtu=1492 store=persistent")
+                    "Сбросить MTU физических адаптеров до стандартных 1500",
+                    // Имя адаптера больше не зашито как "Ethernet"; VPN/туннели не трогаем — у них MTU намеренно меньше.
+                    () => RunPowerShell(
+                        "Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { " +
+                        "Set-NetIPInterface -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -NlMtuBytes 1500 }"),
+                    // Раньше откат ставил 1492 — это МЕНЬШЕ стандартного значения и ухудшало работу сети.
+                    () => { /* 1500 и есть значение по умолчанию — откатывать нечего */ }
                 ),
 
                 // ═══════════════════════════════════════════════
@@ -570,15 +575,16 @@ namespace WindowsTweaks
 
                 ["EnableDarkTheme"] = new TweakAction(
                     "Включение темной темы Windows",
+                    // Перезапуск Проводника больше не нужен: после применения система рассылает WM_SETTINGCHANGE.
+                    // (Прежнее «taskkill explorer & start explorer» из программы с правами администратора
+                    //  запускало Проводник тоже с правами администратора.)
                     () => {
                         SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 0, RegistryValueKind.DWord);
                         SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme", 0, RegistryValueKind.DWord);
-                        try { ExecuteCommand("taskkill /f /im explorer.exe & start explorer.exe"); } catch { }
                     },
                     () => {
                         SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1, RegistryValueKind.DWord);
                         SetRegistryValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme", 1, RegistryValueKind.DWord);
-                        try { ExecuteCommand("taskkill /f /im explorer.exe & start explorer.exe"); } catch { }
                     }
                 ),
 
@@ -597,10 +603,8 @@ namespace WindowsTweaks
                 ["ClassicContextMenu"] = new TweakAction(
                     "Классическое контекстное меню (Windows 11)",
                     () => {
-                        using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"))
-                        {
-                            key?.SetValue("", "", RegistryValueKind.String);
-                        }
+                        SetRegistryValue(@"HKEY_CURRENT_USER\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32",
+                            "", "", RegistryValueKind.String);
                     },
                     () => {
                         try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}"); }
@@ -679,110 +683,111 @@ namespace WindowsTweaks
                 ["DisableWindowsUpdate"] = new TweakAction(
                     "Отключение Windows Update (осторожно!)",
                     () => {
-                        ExecuteCommand("sc stop wuauserv");
-                        ExecuteCommand("sc config wuauserv start=disabled");
+                        StopService("wuauserv");
+                        SetServiceStart("wuauserv", "disabled");
                     },
                     () => {
-                        ExecuteCommand("sc config wuauserv start=auto");
-                        ExecuteCommand("sc start wuauserv");
+                        // По умолчанию wuauserv — «Вручную (запуск по триггеру)», а не «Автоматически»
+                        SetServiceStart("wuauserv", "demand");
+                        StartService("wuauserv");
                     }
                 ),
 
                 ["DisableWindowsSearch"] = new TweakAction(
                     "Отключение службы Windows Search",
                     () => {
-                        ExecuteCommand("sc stop WSearch");
-                        ExecuteCommand("sc config WSearch start=disabled");
+                        StopService("WSearch");
+                        SetServiceStart("WSearch", "disabled");
                     },
                     () => {
-                        ExecuteCommand("sc config WSearch start=auto");
-                        ExecuteCommand("sc start WSearch");
+                        SetServiceStart("WSearch", "delayed-auto");
+                        StartService("WSearch");
                     }
                 ),
 
                 ["DisablePrintSpooler"] = new TweakAction(
                     "Отключение службы печати (Print Spooler)",
                     () => {
-                        ExecuteCommand("sc stop Spooler");
-                        ExecuteCommand("sc config Spooler start=disabled");
+                        StopService("Spooler");
+                        SetServiceStart("Spooler", "disabled");
                     },
                     () => {
-                        ExecuteCommand("sc config Spooler start=auto");
-                        ExecuteCommand("sc start Spooler");
+                        SetServiceStart("Spooler", "auto");
+                        StartService("Spooler");
                     }
                 ),
 
                 ["DisableFax"] = new TweakAction(
                     "Отключение службы факса",
                     () => {
-                        ExecuteCommand("sc stop Fax");
-                        ExecuteCommand("sc config Fax start=disabled");
+                        StopService("Fax");
+                        SetServiceStart("Fax", "disabled");
                     },
                     () => {
-                        ExecuteCommand("sc config Fax start=demand");
+                        SetServiceStart("Fax", "demand");
                     }
                 ),
 
                 ["DisableBluetooth"] = new TweakAction(
                     "Отключение службы Bluetooth",
                     () => {
-                        ExecuteCommand("sc stop bthserv");
-                        ExecuteCommand("sc config bthserv start=disabled");
+                        StopService("bthserv");
+                        SetServiceStart("bthserv", "disabled");
                     },
                     () => {
-                        ExecuteCommand("sc config bthserv start=demand");
-                        ExecuteCommand("sc start bthserv");
+                        SetServiceStart("bthserv", "demand");
+                        StartService("bthserv");
                     }
                 ),
 
                 ["DisableDiagnostic"] = new TweakAction(
                     "Отключение служб диагностики",
                     () => {
-                        ExecuteCommand("sc stop DiagTrack");
-                        ExecuteCommand("sc config DiagTrack start=disabled");
-                        ExecuteCommand("sc stop diagnosticshub.standardcollector.service");
-                        ExecuteCommand("sc config diagnosticshub.standardcollector.service start=disabled");
+                        StopService("DiagTrack");
+                        SetServiceStart("DiagTrack", "disabled");
+                        StopService("diagnosticshub.standardcollector.service");
+                        SetServiceStart("diagnosticshub.standardcollector.service", "disabled");
                     },
                     () => {
-                        ExecuteCommand("sc config DiagTrack start=auto");
-                        ExecuteCommand("sc start DiagTrack");
-                        ExecuteCommand("sc config diagnosticshub.standardcollector.service start=demand");
+                        SetServiceStart("DiagTrack", "auto");
+                        StartService("DiagTrack");
+                        SetServiceStart("diagnosticshub.standardcollector.service", "demand");
                     }
                 ),
 
                 ["DisableRemoteRegistry"] = new TweakAction(
                     "Отключить службу удаленного реестра",
                     () => {
-                        ExecuteCommand("sc stop RemoteRegistry");
-                        ExecuteCommand("sc config RemoteRegistry start=disabled");
+                        StopService("RemoteRegistry");
+                        SetServiceStart("RemoteRegistry", "disabled");
                     },
                     () => {
-                        ExecuteCommand("sc config RemoteRegistry start=demand");
+                        SetServiceStart("RemoteRegistry", "demand");
                     }
                 ),
 
                 ["DisableHomeGroup"] = new TweakAction(
                     "Отключить службы домашней группы",
                     () => {
-                        ExecuteCommand("sc stop HomeGroupListener");
-                        ExecuteCommand("sc config HomeGroupListener start=disabled");
-                        ExecuteCommand("sc stop HomeGroupProvider");
-                        ExecuteCommand("sc config HomeGroupProvider start=disabled");
+                        StopService("HomeGroupListener");
+                        SetServiceStart("HomeGroupListener", "disabled");
+                        StopService("HomeGroupProvider");
+                        SetServiceStart("HomeGroupProvider", "disabled");
                     },
                     () => {
-                        ExecuteCommand("sc config HomeGroupListener start=demand");
-                        ExecuteCommand("sc config HomeGroupProvider start=demand");
+                        SetServiceStart("HomeGroupListener", "demand");
+                        SetServiceStart("HomeGroupProvider", "demand");
                     }
                 ),
 
                 ["DisableErrorReporting"] = new TweakAction(
                     "Отключить службу отчетов об ошибках Windows",
                     () => {
-                        ExecuteCommand("sc stop WerSvc");
-                        ExecuteCommand("sc config WerSvc start=disabled");
+                        StopService("WerSvc");
+                        SetServiceStart("WerSvc", "disabled");
                     },
                     () => {
-                        ExecuteCommand("sc config WerSvc start=demand");
+                        SetServiceStart("WerSvc", "demand");
                     }
                 ),
 
@@ -795,15 +800,20 @@ namespace WindowsTweaks
                 ),
 
                 ["DisableHPET"] = new TweakAction(
-                    "Отключение HPET (High Precision Event Timer)",
-                    () => ExecuteCommand("bcdedit /deletevalue useplatformclock"),
-                    () => ExecuteCommand("bcdedit /set useplatformclock true")
+                    "Не принудительно использовать HPET (сброс параметра useplatformclock)",
+                    // Если параметра нет, bcdedit возвращает код 1 — это нормально (HPET и так не форсируется)
+                    () => ExecuteCommand("bcdedit /deletevalue useplatformclock", 1),
+                    // Раньше откат делал «bcdedit /set useplatformclock true» — это ПРИНУДИТЕЛЬНО включало HPET
+                    // и ухудшало задержки. Состояние по умолчанию — параметр отсутствует, откатывать нечего.
+                    () => { }
                 ),
 
                 ["EnableTRIM"] = new TweakAction(
                     "Принудительно включить TRIM для SSD",
                     () => ExecuteCommand("fsutil behavior set disabledeletenotify 0"),
-                    () => ExecuteCommand("fsutil behavior set disabledeletenotify 1")
+                    // Раньше откат ОТКЛЮЧАЛ TRIM (disabledeletenotify 1) — это вредит SSD.
+                    // По умолчанию TRIM включён, поэтому откат ничего не меняет.
+                    () => { }
                 ),
 
                 ["DisableMouseAcceleration"] = new TweakAction(
@@ -831,12 +841,13 @@ namespace WindowsTweaks
                 ["DisableBiometrics"] = new TweakAction(
                     "Отключить службу биометрии Windows (Windows Hello)",
                     () => {
-                        ExecuteCommand("sc stop WbioSrvc");
-                        ExecuteCommand("sc config WbioSrvc start=disabled");
+                        StopService("WbioSrvc");
+                        SetServiceStart("WbioSrvc", "disabled");
                     },
                     () => {
-                        ExecuteCommand("sc config WbioSrvc start=auto");
-                        ExecuteCommand("sc start WbioSrvc");
+                        // По умолчанию WbioSrvc — «Вручную»
+                        SetServiceStart("WbioSrvc", "demand");
+                        StartService("WbioSrvc");
                     }
                 ),
 
@@ -881,12 +892,17 @@ namespace WindowsTweaks
                 ["DisableNagle"] = new TweakAction(
                     "Отключить алгоритм Nagle (снижение пинга в играх)",
                     () => {
-                        // TcpAckFrequency и TCPNoDelay нужно писать в каждый субключ адаптера.
-                        // Записываем в родительский ключ Parameters — значения наследуются адаптерами.
-                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "TcpAckFrequency", 1, RegistryValueKind.DWord);
-                        SetRegistryValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "TCPNoDelay", 1, RegistryValueKind.DWord);
+                        // Эти параметры читаются только из ключа КАЖДОГО адаптера;
+                        // запись в общий ключ Parameters не действует.
+                        string interfaces = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
+                        SetValueInAllSubKeys(interfaces, "TcpAckFrequency", 1, RegistryValueKind.DWord);
+                        SetValueInAllSubKeys(interfaces, "TCPNoDelay", 1, RegistryValueKind.DWord);
                     },
                     () => {
+                        string interfaces = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
+                        DeleteValueInAllSubKeys(interfaces, "TcpAckFrequency");
+                        DeleteValueInAllSubKeys(interfaces, "TCPNoDelay");
+                        // След прошлых версий программы
                         DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "TcpAckFrequency");
                         DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "TCPNoDelay");
                     }
@@ -938,20 +954,26 @@ namespace WindowsTweaks
                 ["RestoreCmdHereContext"] = new TweakAction(
                     "Восстановление запуска командной строки из папки",
                     () => {
-                        // Возвращает «Открыть окно команд здесь» в контекстное меню
-                        // Используем команду reg для работы с HKCR с правами администратора
-                        ExecuteCommand("reg delete \"HKEY_CLASSES_ROOT\\Directory\\shell\\cmd\" /v HideBasedOnVelocityId /f");
-                        ExecuteCommand("reg delete \"HKEY_CLASSES_ROOT\\Directory\\Background\\shell\\cmd\" /v HideBasedOnVelocityId /f");
-                        ExecuteCommand("reg delete \"HKEY_CLASSES_ROOT\\Directory\\shell\\cmd\" /v ShowBasedOnVelocityId /f");
-                        ExecuteCommand("reg delete \"HKEY_CLASSES_ROOT\\Directory\\Background\\shell\\cmd\" /v ShowBasedOnVelocityId /f");
+                        // Встроенный пункт принадлежит TrustedInstaller — «reg delete» из программы
+                        // завершался отказом в доступе, а ошибка не замечалась. Добавляем собственный пункт.
+                        foreach (string root in new[] { @"Directory\shell", @"Directory\Background\shell" })
+                        {
+                            string key = $@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\{root}\OpenCmdHere";
+                            SetRegistryValue(key, "", "Открыть окно команд здесь", RegistryValueKind.String);
+                            SetRegistryValue(key, "Icon", "cmd.exe", RegistryValueKind.String);
+                            SetRegistryValue(key + @"\command", "", "cmd.exe /s /k pushd \"%V\"", RegistryValueKind.String);
+                        }
                     },
                     () => {
-                        // Скрывает обратно пункт меню
-                        ExecuteCommand("reg add \"HKEY_CLASSES_ROOT\\Directory\\shell\\cmd\" /v HideBasedOnVelocityId /t REG_DWORD /d 6604448 /f");
-                        ExecuteCommand("reg add \"HKEY_CLASSES_ROOT\\Directory\\Background\\shell\\cmd\" /v HideBasedOnVelocityId /t REG_DWORD /d 6604448 /f");
+                        DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\Directory\shell\OpenCmdHere");
+                        DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\Directory\Background\shell\OpenCmdHere");
                     }
                 ),
             };
+
+            AddExtraTweaks(tweaks);   // пакет 2 — см. TweakCatalog.Extra.cs
+            ApplyFixes(tweaks);       // исправления — см. TweakCatalog.Fixes.cs
+            return tweaks;
         }
 
     }

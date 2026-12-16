@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Media;
 
 namespace WindowsTweaks
@@ -13,6 +14,10 @@ namespace WindowsTweaks
         public ThemedDialog()
         {
             InitializeComponent();
+            PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Escape) { Result = false; Close(); }
+            };
         }
 
         // ─────────────────────────────────────────────────

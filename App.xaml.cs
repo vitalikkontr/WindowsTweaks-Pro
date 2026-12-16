@@ -1,16 +1,53 @@
 using System;
+using System.Threading.Tasks;
 using System.Windows;
 
 namespace WindowsTweaks
 {
     public partial class App : Application
     {
+        private System.Threading.Mutex singleInstanceMutex;
+        private bool ownsMutex;
+
         protected override void OnStartup(StartupEventArgs e)
         {
+            // Режим командной строки (--apply, --revert, --status...): окно не создаётся, результат — в коде выхода
+            if (TweakCli.IsCliRequest(e.Args))
+            {
+                singleInstanceMutex = new System.Threading.Mutex(true, @"Global\WindowsTweaksPro_SingleInstance", out ownsMutex);
+                int exitCode = ownsMutex ? TweakCli.Run(e.Args) : 4;
+                if (ownsMutex)
+                {
+                    try { singleInstanceMutex.ReleaseMutex(); } catch { }
+                }
+                Environment.Exit(exitCode);
+                return;
+            }
+
             base.OnStartup(e);
+
+            // Два экземпляра одновременно портили бы общий файл состояния и применяли бы твики наперегонки
+            singleInstanceMutex = new System.Threading.Mutex(true, @"Global\WindowsTweaksPro_SingleInstance", out ownsMutex);
+            if (!ownsMutex)
+            {
+                MessageBox.Show("WindowsTweaks Pro уже запущена.", "WindowsTweaks Pro",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                Shutdown();
+                return;
+            }
 
             AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
             DispatcherUnhandledException += OnDispatcherUnhandledException;
+            TaskScheduler.UnobservedTaskException += (s, ev) => { LogException(ev.Exception); ev.SetObserved(); };
+
+            if (!TweakEngine.IsAdministrator())
+            {
+                MessageBox.Show(
+                    "Программа запущена без прав администратора.\n\n" +
+                    "Большинство твиков (службы, реестр HKLM, powercfg) не сработают.\n" +
+                    "Закройте программу и запустите её от имени администратора.",
+                    "Нет прав администратора", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
 
             ShowWelcomeMessage();
         }
@@ -114,6 +151,8 @@ namespace WindowsTweaks
 
         protected override void OnExit(ExitEventArgs e)
         {
+            try { if (ownsMutex) singleInstanceMutex?.ReleaseMutex(); } catch { }
+            singleInstanceMutex?.Dispose();
             base.OnExit(e);
         }
     }
