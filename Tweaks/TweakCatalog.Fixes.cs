@@ -10,34 +10,59 @@ namespace WindowsTweaks
         private const string AbsentKey = BackupKey + @"\Absent";
         private const string CustomUltimateSchemeGuid = "7b3c1f2a-9d4e-4c8b-a6f1-2e5d8c9b0a14";
 
-        // Заменяет записи основного каталога исправленными версиями
+        // ═══════════════════════════════════════════════════════════
+        // ПРОГРАММЫ И ПРОВОДНИК (Пункт ПКМ 'Удалить содержимое папки)
+        // ═══════════════════════════════════════════════════════════
         private void ApplyFixes(Dictionary<string, TweakAction> tweaks)
         {
             tweaks["EmptyFolderMenu"] = new TweakAction(
                 "Пункт ПКМ 'Удалить содержимое папки'",
-                () => {
-                    string shellPath = @"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\Directory\shell\EmptyFolder";
-                    SetRegistryValue(shellPath, "", "Удалить содержимое папки", RegistryValueKind.String);
-                    SetRegistryValue(shellPath, "Icon", "imageres.dll,257", RegistryValueKind.String);
+                () =>
+                {
+                    const string basePath = @"SOFTWARE\Classes\Directory\shell\EmptyFolder";
 
-                    // Без del /s: ссылки и junction удаляются сами, их содержимое не трогается
-                    string command = "cmd.exe /s /c \"cd /d \"%1\" && (del /f /q /a * >nul 2>&1 & " +
-                                     "for /f \"delims=\" %G in ('dir /b /ad 2^>nul') do rd /s /q \"%G\")\"";
-                    SetRegistryValue(shellPath + @"\command", "", command, RegistryValueKind.String);
+                    using var hklm = Microsoft.Win32.RegistryKey.OpenBaseKey(
+                        Microsoft.Win32.RegistryHive.LocalMachine,
+                        Microsoft.Win32.RegistryView.Registry64);
+
+                    hklm.DeleteSubKeyTree(basePath, false);
+
+                    using (var key = hklm.CreateSubKey(basePath, true))
+                    {
+                        key.SetValue("", "Удалить содержимое папки");
+                        key.SetValue("MUIVerb", "Удалить содержимое папки");
+                        key.SetValue("Icon", "shell32.dll,-16715");
+                        key.SetValue("Position", "bottom");
+                    }
+
+                    using var cmdKey = hklm.CreateSubKey(basePath + @"\command", true);
+                    cmdKey.SetValue("", @"cmd.exe /s /c ""rd /s /q ""%1"" & md ""%1""""");
                 },
-                () => DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\Directory\shell\EmptyFolder")
+                () =>
+                {
+                    try
+                    {
+                        using var hklm = Microsoft.Win32.RegistryKey.OpenBaseKey(
+                            Microsoft.Win32.RegistryHive.LocalMachine,
+                            Microsoft.Win32.RegistryView.Registry64);
+
+                        hklm.DeleteSubKeyTree(@"SOFTWARE\Classes\Directory\shell\EmptyFolder", false);
+                    }
+                    catch { }
+                }
             );
 
-            tweaks["DelayedServicesStart"] = new TweakAction(
-                "Отложенный запуск служб для ускорения старта",
+            // Пункты ПКМ «Копировать в папку...» и «Переместить в папку...» (встроенные обработчики Windows)
+            const string menuHandlers = @"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\AllFilesystemObjects\shellex\ContextMenuHandlers";
+            tweaks["CopyMoveToMenu"] = new TweakAction(
+                "Пункты ПКМ 'Копировать в' и 'Переместить в'",
                 () => {
-                    foreach (string s in new[] { "DiagTrack", "Spooler", "SysMain" })
-                        SetServiceStartUnlessDisabled(s, "delayed-auto");
+                    SetRegistryValue(menuHandlers + @"\Copy To", "", "{C2FBB630-2971-11D1-A18C-00C04FD75D13}", RegistryValueKind.String);
+                    SetRegistryValue(menuHandlers + @"\Move To", "", "{C2FBB631-2971-11D1-A18C-00C04FD75D13}", RegistryValueKind.String);
                 },
                 () => {
-                    // Отключённые другими твиками службы не включаем
-                    foreach (string s in new[] { "DiagTrack", "Spooler", "SysMain" })
-                        SetServiceStartUnlessDisabled(s, "auto");
+                    DeleteRegistryKeyTree(menuHandlers + @"\Copy To");
+                    DeleteRegistryKeyTree(menuHandlers + @"\Move To");
                 }
             );
 

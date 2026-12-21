@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using Microsoft.Win32;
-
+using System.Linq;
 namespace WindowsTweaks
 {
     public partial class TweakEngine
@@ -255,91 +255,103 @@ namespace WindowsTweaks
                         }
                     }
                 ),
-
-                // ═══════════════════════════════════════════════
-                // ПРОГРАММЫ И ПРОВОДНИК (или КОНТЕКСТНОЕ МЕНЮ)
-                // ═══════════════════════════════════════════════
-
-                ["EmptyFolderMenu"] = new TweakAction(
-                    "Пункт ПКМ 'Удалить содержимое папки'",
-                    () => {
-                        string shellPath = @"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\Directory\shell\EmptyFolder";
-                        SetRegistryValue(shellPath, "", "Удалить содержимое папки", RegistryValueKind.String);
-                        SetRegistryValue(shellPath, "Icon", "imageres.dll,257", RegistryValueKind.String);
-
-                        // Без подтверждения. Всё выполняется только если cd в папку удался
-                        // (иначе del сработал бы в чужой папке). Пути в кавычках: пробелы, скобки и & не мешают.
-                        string command = "cmd.exe /s /c \"cd /d \"%1\" && (del /s /f /q *.* >nul & rd /s /q .)\"";
-                        SetRegistryValue(shellPath + @"\command", "", command, RegistryValueKind.String);
-                    },
-                    () => DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\Directory\shell\EmptyFolder")
-                ),
+  
                 // ═══════════════════════════════════════════════
                 // СИСТЕМНЫЕ УТИЛИТЫ / ИНТЕРФЕЙС
                 // ═══════════════════════════════════════════════
 
                 ["EnableClassicPhotoViewer"] = new TweakAction(
-                    "Включить классический Просмотр фотографий Windows",
-                    () => {
-                        const string viewerDll = "%ProgramFiles%\\Windows Photo Viewer\\photoviewer.dll";
-                        string caps = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities";
-                        string[] imageExts = { ".jpg", ".jpeg", ".jfif", ".png", ".gif", ".bmp", ".dib", ".tiff", ".tif" };
+      "Включить классический Просмотр фотографий Windows",
+      () => {
+        const string viewerDll = "%ProgramFiles%\\Windows Photo Viewer\\photoviewer.dll";
+        const string caps = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities";
+        string[] imageExts = { ".jpg", ".jpeg", ".jfif", ".png", ".gif", ".bmp", ".dib", ".tiff", ".tif" };
 
-                        // ОБЯЗАТЕЛЬНО: собственные классы WindowsTweaks.PhotoViewer.* — системные PhotoViewer.FileAssoc.* уже есть в Windows
-                        // и защищены TrustedInstaller (запись в них даёт «Недостаточно прав»)
-                        var classes = new Dictionary<string, string>
-                        {
-                            ["WindowsTweaks.PhotoViewer.Tiff"] = "{FFE2A43C-56B9-4bf5-9A79-CC6D4285608A}",
-                            ["WindowsTweaks.PhotoViewer.Wdp"]  = "{60fd46de-f830-4894-a628-6fa81bc0190d}"
-                        };
-                        foreach (var cls in classes)
-                        {
-                            string open = $@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\{cls.Key}\shell\open";
-                            SetRegistryValue(open + @"\command", "",
-                                "%SystemRoot%\\System32\\rundll32.exe \"%ProgramFiles%\\Windows Photo Viewer\\PhotoViewer.dll\", ImageView_Fullscreen %1",
-                                RegistryValueKind.ExpandString);
-                            SetRegistryValue(open + @"\DropTarget", "Clsid", cls.Value, RegistryValueKind.String);
-                            try { SetRegistryValue(open, "MuiVerb", "@" + viewerDll + ",-3043", RegistryValueKind.ExpandString); } catch { }
-                        }
+        // ОБЯЗАТЕЛЬНО: собственные классы WindowsTweaks.PhotoViewer.* — системные PhotoViewer.FileAssoc.* защищены TrustedInstaller
+        var classes = new Dictionary<string, string>
+        {
+            ["WindowsTweaks.PhotoViewer.Tiff"] = "{FFE2A43C-56B9-4bf5-9A79-CC6D4285608A}",
+            ["WindowsTweaks.PhotoViewer.Wdp"] = "{60fd46de-f830-4894-a628-6fa81bc0190d}"
+        };
+        foreach (var cls in classes)
+        {
+            string open = $@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\{cls.Key}\shell\open";
+            SetRegistryValue(open + @"\command", "",
+                "%SystemRoot%\\System32\\rundll32.exe \"%ProgramFiles%\\Windows Photo Viewer\\PhotoViewer.dll\", ImageView_Fullscreen %1",
+                RegistryValueKind.ExpandString);
+            SetRegistryValue(open + @"\DropTarget", "Clsid", cls.Value, RegistryValueKind.String);
+            try { SetRegistryValue(open, "MuiVerb", "@" + viewerDll + ",-3043", RegistryValueKind.ExpandString); } catch { }
+        }
 
-                        // Пункт в меню «Открыть с помощью» для каждого расширения
-                        foreach (string ext in imageExts)
-                        {
-                            try { SetRegistryValue($@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\{ext}\OpenWithProgids", "WindowsTweaks.PhotoViewer.Tiff", new byte[0], RegistryValueKind.None); }
-                            catch { }
-                        }
+        // Пункт в меню «Открыть с помощью» для каждого расширения
+        foreach (string ext in imageExts)
+        {
+            try { SetRegistryValue($@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\{ext}\OpenWithProgids", "WindowsTweaks.PhotoViewer.Tiff", new byte[0], RegistryValueKind.None); }
+            catch { }
+        }
 
-                        // НЕОБЯЗАТЕЛЬНО: раздел Microsoft\Windows Photo Viewer на ряде сборок защищён TrustedInstaller —
-                        // он нужен только для строки в «Приложениях по умолчанию»
-                        try
-                        {
-                            foreach (string ext in imageExts)
-                                SetRegistryValue(caps + @"\FileAssociations", ext, "WindowsTweaks.PhotoViewer.Tiff", RegistryValueKind.String);
-                            SetRegistryValue(caps + @"\FileAssociations", ".wdp", "WindowsTweaks.PhotoViewer.Wdp", RegistryValueKind.String);
-                            SetRegistryValue(caps + @"\FileAssociations", ".jxr", "WindowsTweaks.PhotoViewer.Wdp", RegistryValueKind.String);
-                            SetRegistryValue(caps, "ApplicationName", "@" + viewerDll + ",-3009", RegistryValueKind.ExpandString);
-                            SetRegistryValue(caps, "ApplicationDescription", "@" + viewerDll + ",-3069", RegistryValueKind.ExpandString);
-                            SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\RegisteredApplications", "Windows Photo Viewer",
-                                @"SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities", RegistryValueKind.String);
-                        }
-                        catch { }
-                    },
-                    () => {
-                        foreach (string ext in new[] { ".jpg", ".jpeg", ".jfif", ".png", ".gif", ".bmp", ".dib", ".tiff", ".tif" })
-                        {
-                            try { DeleteRegistryValue($@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\{ext}\OpenWithProgids", "WindowsTweaks.PhotoViewer.Tiff"); }
-                            catch { }
-                        }
-                        try
-                        {
-                            DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities");
-                            DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\RegisteredApplications", "Windows Photo Viewer");
-                        }
-                        catch { }
-                        DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\WindowsTweaks.PhotoViewer.Tiff");
-                        DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\WindowsTweaks.PhotoViewer.Wdp");
-                    }
-                ),
+        // НЕОБЯЗАТЕЛЬНО: строка в «Приложениях по умолчанию». Пишем только то, чего ещё нет (родные значения не трогаем)
+        try
+        {
+            string fa = caps + @"\FileAssociations";
+            foreach (string ext in imageExts)
+                if (Microsoft.Win32.Registry.GetValue(fa, ext, null) == null)
+                    SetRegistryValue(fa, ext, "WindowsTweaks.PhotoViewer.Tiff", RegistryValueKind.String);
+            foreach (string ext in new[] { ".wdp", ".jxr" })
+                if (Microsoft.Win32.Registry.GetValue(fa, ext, null) == null)
+                    SetRegistryValue(fa, ext, "WindowsTweaks.PhotoViewer.Wdp", RegistryValueKind.String);
+
+            if (Microsoft.Win32.Registry.GetValue(caps, "ApplicationName", null) == null)
+                SetRegistryValue(caps, "ApplicationName", "@" + viewerDll + ",-3009", RegistryValueKind.ExpandString);
+            if (Microsoft.Win32.Registry.GetValue(caps, "ApplicationDescription", null) == null)
+                SetRegistryValue(caps, "ApplicationDescription", "@" + viewerDll + ",-3069", RegistryValueKind.ExpandString);
+            if (Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\RegisteredApplications", "Windows Photo Viewer", null) == null)
+                SetRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\RegisteredApplications", "Windows Photo Viewer",
+                    @"SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities", RegistryValueKind.String);
+        }
+        catch { }
+    },
+    () => {
+        const string caps = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities";
+        string[] imageExts = { ".jpg", ".jpeg", ".jfif", ".png", ".gif", ".bmp", ".dib", ".tiff", ".tif" };
+
+        foreach (string ext in imageExts)
+        {
+            try { DeleteRegistryValue($@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\{ext}\OpenWithProgids", "WindowsTweaks.PhotoViewer.Tiff"); }
+            catch { }
+        }
+
+        // Убираем только значения, которые указывают на наши классы
+        foreach (string ext in imageExts.Concat(new[] { ".wdp", ".jxr" }))
+        {
+            try
+            {
+                string v = Microsoft.Win32.Registry.GetValue(caps + @"\FileAssociations", ext, null) as string;
+                if (v != null && v.StartsWith("WindowsTweaks.PhotoViewer.", StringComparison.OrdinalIgnoreCase))
+                    DeleteRegistryValue(caps + @"\FileAssociations", ext);
+            }
+            catch { }
+        }
+
+        // Ветку Capabilities и RegisteredApplications удаляем, только если в FileAssociations ничего не осталось
+        bool empty = false;
+        try
+        {
+            using (var fa = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows Photo Viewer\Capabilities\FileAssociations"))
+                empty = fa == null || fa.ValueCount == 0;
+        }
+        catch { }
+
+        if (empty)
+        {
+            try { DeleteRegistryKeyTree(caps); } catch { }
+            try { DeleteRegistryValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\RegisteredApplications", "Windows Photo Viewer"); } catch { }
+        }
+
+        try { DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\WindowsTweaks.PhotoViewer.Tiff"); } catch { }
+        try { DeleteRegistryKeyTree(@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\WindowsTweaks.PhotoViewer.Wdp"); } catch { }
+    }
+),
 
                 // ═══════════════════════════════════════════════
                 // КОНФИДЕНЦИАЛЬНОСТЬ
